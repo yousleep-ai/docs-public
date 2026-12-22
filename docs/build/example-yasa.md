@@ -82,9 +82,12 @@ does four things, in order:
 
 1. **Selects the channels** the platform chose for this run, and checks each header
    label against the manifest, so the wrong file is refused before any signal is read.
-2. **Loads only those channels.** MNE reads the file's header first; the script picks the
-   selected channels and loads them. A polysomnogram carries dozens of channels, and
+2. **Loads only those channels.** A polysomnogram carries dozens of channels, and
    loading all of them makes memory grow with the file rather than with the selection.
+   MNE also gives every channel it opens the highest sampling rate among them, so the
+   script opens the selected ones alone. It reads the labels from the header itself: the
+   manifest's index counts every signal in the file, and MNE leaves out annotation signals
+   and renames the channels of a repeated label.
 3. **Passes subject values** only when the study records an age YASA accepts
    (0 < age < 120) and a sex of `male` or `female`. YASA's classifiers with demographics
    were trained on a binary sex and need both values; in every other case the script
@@ -93,13 +96,17 @@ does four things, in order:
    every stage's probability when the user asks for it (step 3).
 
 ```python
-raw = mne.io.read_raw_edf(manifest.inputs.recording.path, preload=False, verbose="ERROR")
-selected = select_channels(manifest, header_labels=raw.ch_names)  # refuses the wrong file
+path = manifest.inputs.recording.path
+labels = [signal.label for signal in read_edf_header(path).signals]
+selected = select_channels(manifest, header_labels=labels)  # refuses the wrong file
+wanted = {channel.source_name for channel in selected}
+raw = mne.io.read_raw_edf(path, include=sorted(wanted), preload=False, verbose="ERROR")
+opened = [index for index, label in enumerate(labels) if label in wanted]
+raw.pick([opened.index(channel.index) for channel in selected])
 header = {}
-for channel in selected:  # at most one EEG, one EOG and one EMG
-    header.setdefault(channel.type, raw.ch_names[channel.index])
-raw.pick([channel.index for channel in selected])
-raw.load_data()  # reads the selected channels only
+for channel, name in zip(selected, raw.ch_names):  # at most one EEG, one EOG and one EMG
+    header.setdefault(channel.type, name)
+raw.load_data()
 
 subject = manifest.inputs.metadata.subject if manifest.inputs.metadata else None
 metadata = None
@@ -126,12 +133,13 @@ save_event_blocks(output, events, device={"software": "yasa", "version": yasa.__
 ```
 
 `STAGES` maps YASA's stage names (`WAKE`, `N1`, `N2`,
-`N3`, `REM`) to the platform's labels. The script uses four helpers from
+`N3`, `REM`) to the platform's labels. The script uses five helpers from
 `yousleep-common`:
 
 | Helper | What it does |
 |---|---|
 | [`load_manifest`][yousleep_common.utils.manifest.load_manifest] | Reads and validates the manifest the platform writes |
+| [`read_edf_header`][yousleep_common.cli.manifest.read_edf_header] | Reads the label of every signal in the recording's header |
 | [`select_channels`][yousleep_common.utils.analysis.select_channels] | Returns the selected channels by index, and refuses a file whose labels differ |
 | [`Event`][yousleep_common.models.events.Event] | One scored interval, with its label, probability and channels |
 | [`save_event_blocks`][yousleep_common.utils.event_blocks.save_event_blocks] | Writes the events document, with an optional `device` block |
