@@ -33,8 +33,8 @@ is created.
 
 1. The user's computer cleans the header and registers the recording.
 2. The file goes straight from the user's computer to storage, by a signed URL.
-3. youSleep's runners read it once to check it and take its annotations
-   (times and labels, and the text of any that match no known label).
+3. youSleep's runners read it once to check it and take its annotations' times
+   and labels. The text of one that matches no known label stays in the file.
 4. Each analysis runs in a container with no network: on youSleep's server, or
    on the organisation's own runner when it runs its analyses at its site. The
    result goes to storage; the runner deletes its copy of the recording.
