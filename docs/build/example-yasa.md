@@ -15,7 +15,7 @@ called from Python.
 | **Result** | A container image and a configuration that run YASA's sleep staging on the channels the platform selects, ready to send for registration |
 | **Time** | About an hour. The first image build takes 5 to 10 minutes, longer under emulation on an arm64 machine such as a Mac with Apple silicon |
 | **Requirements** | Docker, uv (or Python 3.11 or later with pip), and a text editor |
-| **Tested with** | `yousleep-common` 33.4.0 and YASA 0.7.0 |
+| **Tested with** | `yousleep-common` 56.3.0 and YASA 0.7.0 |
 | **Finished project** | [`yasa-sleep-staging/`](https://github.com/yousleep-ai/analysis-example/tree/main/yasa-sleep-staging) in the public examples repository |
 
 ## Tools and resources
@@ -26,7 +26,7 @@ called from Python.
 | uv | Runs the youSleep tools and locks the dependencies | [Installing uv](https://docs.astral.sh/uv/getting-started/installation/) |
 | `yousleep-common` | Provides `yousleep-init`, `yousleep-verify` and `yousleep-manifest` | Nothing to install with uv: `uvx` fetches it on first use |
 
-We suggest [uv](https://docs.astral.sh/uv/). `uvx --from yousleep-common==33.4.0 …` runs
+We suggest [uv](https://docs.astral.sh/uv/). `uvx --from yousleep-common==56.3.0 …` runs
 a youSleep tool at an exact version without installing anything, and `uv pip compile`
 locks dependencies for the platform's architecture from any machine. The commands
 below use it.
@@ -36,10 +36,10 @@ below use it.
 
     ```bash
     python3 -m venv .venv && source .venv/bin/activate
-    pip install yousleep-common==33.4.0
+    pip install yousleep-common==56.3.0
     ```
 
-    Then run `yousleep-init …` where the tutorial shows `uvx --from yousleep-common==33.4.0 yousleep-init …`.
+    Then run `yousleep-init …` where the tutorial shows `uvx --from yousleep-common==56.3.0 yousleep-init …`.
     The generated Makefile finds the installed tools by itself. Step 4 shows how to lock
     the dependencies without uv.
 
@@ -58,7 +58,7 @@ below use it.
 ## 1. Generate the project
 
 ```bash
-uvx --from yousleep-common==33.4.0 yousleep-init yasa-staging --no-input \
+uvx --from yousleep-common==56.3.0 yousleep-init yasa-staging --no-input \
     --name "YASA sleep staging" --developer "Raphael Vallat" \
     --source-url https://github.com/raphaelvallat/yasa --source-licence BSD-3-Clause \
     --channel EEG:1-1@81 --channel EOG:0-1@81 --channel EMG:0-1@81
@@ -78,43 +78,62 @@ any change, so a later failure points to the change that caused it.
 
 Replace the placeholder method in `analysis.py`. The finished script
 ([`analysis.py`](https://github.com/yousleep-ai/analysis-example/blob/main/yasa-sleep-staging/analysis.py))
-does four things, in order:
+does five things, in order:
 
 1. **Selects the channels** the platform chose for this run, and checks each header
    label against the manifest, so the wrong file is refused before any signal is read.
-2. **Loads only those channels.** A polysomnogram carries dozens of channels, and
-   loading all of them makes memory grow with the file rather than with the selection.
-   MNE also gives every channel it opens the highest sampling rate among them, so the
-   script opens the selected ones alone. It reads the labels from the header itself: the
-   manifest's index counts every signal in the file, and MNE leaves out annotation signals
-   and renames the channels of a repeated label.
-3. **Passes subject values** only when the study records an age YASA accepts
+2. **Loads only those channels**, with
+   [`EdfSignals`][yousleep_common.edf.signals.EdfSignals], the platform's own reader. A
+   polysomnogram carries dozens of channels, and loading all of them makes memory grow
+   with the file rather than with the selection. The reader opens signals by the index
+   the manifest gives, each at its own sampling rate. The script brings each one to the
+   100 Hz YASA stages at, with the function and settings YASA uses itself, so a slow
+   channel is never brought up to a faster one's rate first.
+3. **Refuses what YASA cannot stage correctly**, each with an exit code of its own
+   (step 3). YASA stages on amplitudes, so a channel's unit must be a voltage; the
+   manifest gives the unit as the platform read it or a person corrected it. A recording
+   with a gap is refused too, because YASA takes one unbroken signal, and every stage
+   after the gap would be at the wrong time.
+4. **Passes subject values** only when the study records an age YASA accepts
    (0 < age < 120) and a sex of `male` or `female`. YASA's classifiers with demographics
    were trained on a binary sex and need both values; in every other case the script
    runs the classifier without demographics.
-4. **Writes one event per 30-second epoch**: the predicted stage with its probability, or
+5. **Writes one event per 30-second epoch**: the predicted stage with its probability, or
    every stage's probability when the user asks for it (step 3).
 
 ```python
-path = manifest.inputs.recording.path
-labels = [signal.label for signal in read_edf_header(path).signals]
+def read_raw(recording: EdfSignals, channels: list) -> mne.io.RawArray:
+    """The channels as YASA takes them: in volts, named by type, at most one of each.
+
+    Each is brought from its own sampling rate to YASA's 100 Hz, the way YASA does it.
+    """
+    signals = recording.read([channel.index for channel in channels])
+    data = []
+    for channel in channels:
+        volts = signals.pop(0) * VOLTS[channel.unit]
+        rate = recording.signals[channel.index].sample_rate
+        data.append(volts if rate == RATE else mne.filter.resample(volts, RATE, rate, npad="auto"))
+    info = mne.create_info([channel.type for channel in channels], RATE, "eeg")
+    return mne.io.RawArray(data, info, verbose="ERROR")
+
+
+recording = EdfSignals(open(manifest.inputs.recording.path, "rb"))
+labels = [signal.label for signal in recording.signals]
 selected = select_channels(manifest, header_labels=labels)  # refuses the wrong file
-wanted = {channel.source_name for channel in selected}
-raw = mne.io.read_raw_edf(path, include=sorted(wanted), preload=False, verbose="ERROR")
-opened = [index for index, label in enumerate(labels) if label in wanted]
-raw.pick([opened.index(channel.index) for channel in selected])
-header = {}
-for channel, name in zip(selected, raw.ch_names):  # at most one EEG, one EOG and one EMG
-    header.setdefault(channel.type, name)
-raw.load_data()
+for channel in selected:
+    if channel.unit not in VOLTS:
+        refuse(NOT_A_VOLTAGE, f"The unit of the {channel.type} channel at index "
+               f"{channel.index} is {channel.unit}, not a voltage ({', '.join(VOLTS)}).")
+raw = read_raw(recording, selected)
 
 subject = manifest.inputs.metadata.subject if manifest.inputs.metadata else None
 metadata = None
 if subject and subject.age and 0 < subject.age < 120 and subject.sex in ("male", "female"):
     metadata = {"age": subject.age, "male": subject.sex == "male"}
 
-staging = yasa.SleepStaging(raw, eeg_name=header["EEG"], eog_name=header.get("EOG"),
-                            emg_name=header.get("EMG"), metadata=metadata)
+staging = yasa.SleepStaging(raw, eeg_name="EEG", metadata=metadata,
+                            eog_name="EOG" if "EOG" in raw.ch_names else None,
+                            emg_name="EMG" if "EMG" in raw.ch_names else None)
 hypnogram = staging.predict()  # stages per epoch, with .proba
 
 store_all = bool(manifest.parameters.get("store-all-probabilities", False))
@@ -132,15 +151,18 @@ for i, stage in enumerate(hypnogram.hypno):
 save_event_blocks(output, events, device={"software": "yasa", "version": yasa.__version__})
 ```
 
-`STAGES` maps YASA's stage names (`WAKE`, `N1`, `N2`,
-`N3`, `REM`) to the platform's labels. The script uses five helpers from
-`yousleep-common`:
+`STAGES` maps YASA's stage names (`WAKE`, `N1`, `N2`, `N3`, `REM`) to the platform's
+labels, `VOLTS` holds the voltages the manifest can name (`V`, `mV`, `uV`) with the volts
+in one of each, and `RATE` is 100. `refuse` prints the reason and exits with the code it is
+given: `NOT_A_VOLTAGE` is 16, and `NOT_READABLE`, 18, is for the `ValueError` the reader
+raises on a recording it cannot read. The finished script catches that error, left out
+here for brevity. The script uses five helpers from `yousleep-common`:
 
 | Helper | What it does |
 |---|---|
 | [`load_manifest`][yousleep_common.utils.manifest.load_manifest] | Reads and validates the manifest the platform writes |
-| [`read_edf_header`][yousleep_common.cli.manifest.read_edf_header] | Reads the label of every signal in the recording's header |
-| [`select_channels`][yousleep_common.utils.analysis.select_channels] | Returns the selected channels by index, and refuses a file whose labels differ |
+| [`EdfSignals`][yousleep_common.edf.signals.EdfSignals] | Opens an EDF or BDF recording, and reads the signals asked for |
+| [`select_channels`][yousleep_common.utils.analysis.select_channels] | Returns the selected channels by index, each with its unit, and refuses a file whose labels differ |
 | [`Event`][yousleep_common.models.events.Event] | One scored interval, with its label, probability and channels |
 | [`save_event_blocks`][yousleep_common.utils.event_blocks.save_event_blocks] | Writes the events document, with an optional `device` block |
 
@@ -159,7 +181,7 @@ results; new classifiers need a new analysis id, as
 
 `yasa-staging.yaml` already holds the channel types and the provenance from the
 command's flags. Add the source version, the subject values, the five output labels, the
-full-probability parameter and the citation. The parts you edit look like this
+full-probability parameter, the citation and the exit codes. The parts you edit look like this
 ([full file](https://github.com/yousleep-ai/analysis-example/blob/main/yasa-sleep-staging/yasa-staging.yaml)):
 
 ```yaml
@@ -177,6 +199,15 @@ evidence:
       url: "https://doi.org/10.7554/eLife.70092"
       name: "Vallat and Walker, 2021"
       by: "developer"
+docker:
+  image: "ghcr.io/yousleep-ai/yousleep/analysis-yasa"
+  tag: "1.1.0"
+  exit_codes:
+    16:
+      failure_code: "analysis_input_rejected"
+      message: "The unit of a selected channel is missing or is not a voltage (uV, mV or V), and YASA stages on amplitudes. Set the channel's unit, or select another channel."
+    18:
+      failure_code: "analysis_input_unreadable"   # the platform's own message is shown
 resources:
   cpu_cores: 1
   base_system_memory_mib: 600   # set from the peak in step 5
@@ -212,12 +243,17 @@ parameters:
       description: "Write every stage's probability per epoch instead of the predicted stage only."
 ```
 
-- **Sampling rates.** YASA requires the recording to be sampled above 80 Hz, then
-  resamples it to 100 Hz and filters it to 0.4-30 Hz. The bounds in a configuration are
-  inclusive, so every channel requires at least 81 Hz. A channel below that, such as the
+- **Sampling rates.** YASA requires more than 80 Hz, stages at 100 Hz and filters to
+  0.4-30 Hz. The bounds in a configuration are inclusive, so every channel requires at
+  least 81 Hz. A channel below that, such as the
   1 Hz chin signal some recordings carry, is left out, and the run continues without it.
 - **Source version.** `source_version` names the YASA release in the image and the
   classifier generation it loads. It is shown on the analysis page.
+- **Exit codes.** `docker.exit_codes` says what the image's own exit codes mean. A user
+  whose channel has no usable unit, or whose recording cannot be read, is told so instead
+  of seeing an unclassified failure, as
+  [Telling the user why a run failed](../components/common/analysis-authoring.md#telling-the-user-why-a-run-failed)
+  describes.
 - **Full probabilities.** `supports_full_probabilistic_output` tells the platform the
   analysis can write every stage's probability. A user asks for it per run through the
   `store-all-probabilities` parameter, which the script reads from the manifest.
@@ -235,7 +271,7 @@ List the direct dependencies in `requirements.in`, and compile them into
 packages.
 
 ```text
-yousleep-common==33.4.0
+yousleep-common[edf-signals]==56.3.0
 mne==1.13.2
 yasa==0.7.0
 ```
@@ -307,6 +343,7 @@ male.
 | `values` | Probabilities appear only on labels declared `probabilistic` | Pass |
 | `times` | Every event ends within the recording | Pass |
 | `determinism` | Two runs give the same events | Pass |
+| `positions` | The same channels at other places in the file give the same events | Pass |
 | `required-only` | A run with only the required channels and no subject values succeeds | Pass, EEG only |
 | `expected` | The events match the recorded document (step 6) | Pass |
 
@@ -327,7 +364,12 @@ image's output with it, so any change in results is reported. Record it from the
 linux/amd64 build: floating-point results differ between architectures, and an arm64
 build does not match an amd64 recording.
 
-Run the check in CI as well. The finished project's repository runs it on every pull
+The channels the check selects are in microvolts, so the finished project tests the other
+units itself, in
+[`test_analysis.py`](https://github.com/yousleep-ai/analysis-example/blob/main/yasa-sleep-staging/test_analysis.py),
+which `make test` runs in the image.
+
+Run the checks in CI as well. The finished project's repository runs them on every pull
 request with
 [`verify.yml`](https://github.com/yousleep-ai/analysis-example/blob/main/.github/workflows/verify.yml).
 
