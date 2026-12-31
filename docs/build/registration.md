@@ -18,7 +18,10 @@ A project started with [`yousleep-init`](../components/common/init.md) has every
 below in place after `make record`.
 
 - **The image**, as a reference we can pull or as a `docker save` archive.
-- **The configuration file**, the one `yousleep-verify` passed with.
+- **The configuration file**, the one `yousleep-verify` passed with. If the image ends
+  with exit codes of its own, the file
+  [says what each one means](../components/common/analysis-authoring.md#telling-the-user-why-a-run-failed),
+  and the check shows what a user would be told.
 - **The expected document**, `conformance/expected-events.json.gz`, recorded with
   `--record` on your final image.
 - **The check's report**, `yousleep-verify --json`, so that we can compare it with
